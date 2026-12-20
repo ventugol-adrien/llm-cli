@@ -543,6 +543,13 @@ if [[ "$HAS_TOOL_HISTORY" == true ]]; then
 			}
 		] |
 		.[-1].content += [
+			($request.pdfs // [])[] | {
+				type: "document",
+				mime_type: .mime_type,
+				data: .data
+			}
+		] |
+		.[-1].content += [
 			($request.files // [])[] | {
 				type: "text",
 				text: ("File: " + .path + "\n\n" + .content)
@@ -556,6 +563,7 @@ if [[ ${#TOOL_NAMES[@]} -gt 0 ]]; then
 		db:init_session
 		db:insert_message user "$MESSAGE" "$MESSAGE_METADATA" "turn:$REQ_ID:user" "$REQ_ID"
 	fi
+	LLAMA_TOOL_MESSAGES='[]'
 	STREAM_OPTIONS=()
 	if [[ "$BUFFERED" == true ]]; then
 		STREAM_OPTIONS+=(--buffered)
@@ -584,13 +592,6 @@ if [[ ${#TOOL_NAMES[@]} -gt 0 ]]; then
 		if ! send_request | python3 "$SCRIPT_DIRECTORY/stream_response.py" \
 			--provider "$PROVIDER" \
 			--interaction-file "$RAW_RESPONSE_FILE" \
-		.[-1].content += [
-			($request.pdfs // [])[] | {
-				type: "document",
-				mime_type: .mime_type,
-				data: .data
-			}
-		] |
 			--status-label "$request_status" "${STREAM_OPTIONS[@]}"; then
 			if [[ -s "$RAW_RESPONSE_FILE" ]]; then
 				if jq -e 'has("error")' "$RAW_RESPONSE_FILE" >/dev/null; then
@@ -671,7 +672,6 @@ if [[ ${#TOOL_NAMES[@]} -gt 0 ]]; then
 			selected=false
 			for tool_name in "${FUNCTION_TOOL_NAMES[@]}"; do
 				if [[ "$tool_name" == "$call_name" ]]; then
-	LLAMA_TOOL_MESSAGES='[]'
 					selected=true
 					break
 				fi
