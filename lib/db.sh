@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 APP_HOME="${HOME}/.local/share/llm-cli"
-DB="$APP_HOME/.db"
 LLM_HISTORY_LIMIT=${LLM_HISTORY_LIMIT:-}
+
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/utils.sh"
 
 mkdir -p "$APP_HOME"
 
@@ -10,6 +11,10 @@ for file in "$APP_HOME"/*.env; do
 		source "$file"
 	fi
 done
+
+db_path >/dev/null
+DB="$LLM_CLIENT_DB_PATH"
+mkdir -p "$(dirname "$DB")"
 
 sqlite3 "$DB" <<-"EOF"
 	CREATE TABLE IF NOT EXISTS sessions (

@@ -10,7 +10,7 @@ fi
 LLM_CLI_CONFIG="${LLM_CLI_CONFIG:-$HOME/.config/llm-cli}"
 LLM_CLI_PROFILE_DIR="${LLM_CLI_PROFILE_DIR:-$LLM_CLI_CONFIG/profiles}"
 LLM_CLI_HOOKS="${LLM_CLI_HOOKS:-$LLM_CLI_CONFIG/hooks}"
-USAGE="[--profile NAME] {llama|gemini|grok|manage} [arguments]"
+USAGE="[--profile NAME] {llama|gemini|grok|manage|print_sessions} [arguments]"
 
 if [[ ! -d "$LLM_CLI_CONFIG" ]]; then
 	mkdir -p "$LLM_CLI_CONFIG"
@@ -57,6 +57,10 @@ gemini | grok)
 manage)
 	LLM_CLI_COMMAND=manage
 	command_path="$SCRIPT_DIRECTORY/../libexec/manage.sh"
+	;;
+print_sessions)
+	LLM_CLI_COMMAND=print_sessions
+	command_path="$SCRIPT_DIRECTORY/../libexec/print_sessions.sh"
 	;;
 *)
 	echo "Usage: $0 $USAGE"
@@ -135,7 +139,10 @@ if [[ "$profile_required" == true || -e "$profile_path" || -L "$profile_path" ]]
 	fi
 	unset profile_shell_options
 fi
-if [[ "$LLM_CLI_COMMAND" != manage ]]; then
+source "$SCRIPT_DIRECTORY/../lib/utils.sh"
+db_path >/dev/null
+if [[ "$LLM_CLI_COMMAND" == llama || "$LLM_CLI_COMMAND" == gemini ||
+	"$LLM_CLI_COMMAND" == grok ]]; then
 	export LLM_CLI_PROVIDER="$LLM_CLI_COMMAND"
 fi
 

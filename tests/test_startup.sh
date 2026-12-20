@@ -12,8 +12,10 @@ unset EXPLICIT_PROFILE_MARKER PROFILE_QUOTED PROFILE_EMPTY
 export TEST_COMMAND_STATUS=0
 LAUNCHER_OPTIONS=()
 
-mkdir -p "$TEST_DIRECTORY/cli with spaces/bin" "$TEST_DIRECTORY/cli with spaces/libexec"
+mkdir -p "$TEST_DIRECTORY/cli with spaces/bin" "$TEST_DIRECTORY/cli with spaces/lib" \
+	"$TEST_DIRECTORY/cli with spaces/libexec"
 cp "$ROOT/bin/llm.sh" "$TEST_DIRECTORY/cli with spaces/bin/llm.sh"
+cp "$ROOT/lib/utils.sh" "$TEST_DIRECTORY/cli with spaces/lib/utils.sh"
 LAUNCHER="$TEST_DIRECTORY/cli with spaces/bin/llm.sh"
 cat >"$TEST_DIRECTORY/cli with spaces/libexec/ask.sh" <<'SCRIPT'
 #!/usr/bin/env bash
