@@ -5,3 +5,4 @@
 __pycache__/stream_response.cpython-314.pyc
 **/__pycache__/
 .venv
+*.egg-info

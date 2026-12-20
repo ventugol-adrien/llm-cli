@@ -1,7 +1,7 @@
 [project]
 name = "llm-cli"
 version = "0.1.0"
-description = "Add your description here"
+description = "LLM CLI Client with Python packages for scripting and creating jobs"
 readme = "README.md"
 authors = [
     { name = "Adrien Ventugol", email = "ventugol.adrien@gmail.com" }
@@ -13,4 +13,17 @@ dependencies = [
     "pydantic>=2.14.3,<3",
     "pyyaml>=6.0.3,<7",
     "rich>=15.0.0,<16",
+    "sqlite-vec>=0.1.6,<0.2",
 ]
+
+[project.scripts]
+export = "llm_client.cli:export"
+ingest = "llm_client.cli:ingest"
+search = "llm_client.cli:search"
+
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.package-data]
+"llm_client.db" = ["schema.sql", "rag_schema.sql", "rag_fts.sql"]
