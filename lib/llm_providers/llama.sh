@@ -21,18 +21,31 @@ build_request() {
 		URL="$(llama:base_url)/v1/chat/completions"
 	fi
 
+	local tools_json='[]'
+	if [[ ${#TOOL_DEFINITIONS[@]} -gt 0 ]]; then
+		tools_json=$(printf '%s\n' "${TOOL_DEFINITIONS[@]}" | jq -sc '
+			map({
+				type: "function",
+				function: {
+					name,
+					description,
+					parameters
+				}
+			})')
+	fi
 	REQ=$(jq -cn \
 		--arg model "$MODEL" \
 		--arg schema_name "$SCHEMA_NAME" \
 		--argjson schema "$SCHEMA_JSON" \
+		--argjson tools "$tools_json" \
+		--argjson stream "$STREAM" \
 		--rawfile request "$REQUEST_FILE" \
 		'($request | fromjson) as $request |
 		{
 			model: $model,
 			messages: (
 				$request.messages as $messages |
-				$messages[:-1] + [
-					$messages[-1] as $last |
+				def attach_to_latest($last):
 					$last | .content = (
 						if (($request.images // []) | length) + (($request.files // []) | length) > 0 then
 							[{type: "text", text: $last.content}] +
@@ -49,13 +62,51 @@ build_request() {
 						else
 							$last.content
 						end
-					)
-				]
+					);
+				if (($request.llama_tool_messages | type) == "array") or
+					any($request.session_events[]?; .role == "assistant_step" or .role == "tool_result") then
+					[$messages[0]] +
+					[
+						$request.session_events[]? |
+						if .role == "user" or .role == "assistant" then
+							{role, content}
+						elif .role == "assistant_step" or .role == "tool_result" then
+							.content | fromjson |
+							if .type == "openai_tool_calls" then
+								{role: "assistant", tool_calls}
+							elif .type == "function_call" then
+								{role: "assistant", tool_calls: [{
+									id: .id,
+									type: "function",
+									function: {name: .name, arguments: (.arguments | tojson)}
+								}]}
+							elif .type == "function_result" then
+								{role: "tool", tool_call_id: .call_id, content: (.result[0].text // "")}
+							elif .type == "model_output" then
+								{role: "assistant", content: (
+									[.content[]? | select(.type == "text") | .text // ""] | join("")
+								)}
+							else
+								empty
+							end
+						else
+							empty
+						end
+					] +
+					[attach_to_latest($messages[-1])] +
+					($request.llama_tool_messages // [])
+				else
+					$messages[:-1] + [attach_to_latest($messages[-1])]
+				end
 			),
 			temperature: 0.6,
-			stream: true,
-			stream_options: {include_usage: true}
+			stream: $stream
 		} +
+		(if $stream then {stream_options: {include_usage: true}} else {} end) +
+		(if ($tools | length) > 0 then {
+			tools: $tools,
+			tool_choice: "auto"
+		} else {} end) +
 		(if $schema_name != "" then {response_format: {
 			type: "json_schema",
 			json_schema: {name: $schema_name, schema: $schema, strict: true}

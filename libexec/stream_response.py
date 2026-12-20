@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import sys
 import time
 from html.parser import HTMLParser
@@ -58,6 +59,35 @@ class JsonOutputTheme(SyntaxTheme):
         return Style.null()
 
 
+def preserve_markdown_line_breaks(markdown: str) -> str:
+    lines: list[str] = []
+    fence_character = ""
+    fence_length = 0
+    for line in markdown.splitlines(keepends=True):
+        if line.endswith("\r\n"):
+            content, ending = line[:-2], "\r\n"
+        elif line.endswith(("\n", "\r")):
+            content, ending = line[:-1], line[-1]
+        else:
+            content, ending = line, ""
+
+        fence = re.match(r"^\s*(`{3,}|~{3,})", content)
+        if fence:
+            marker = fence.group(1)
+            if not fence_character:
+                fence_character = marker[0]
+                fence_length = len(marker)
+            elif marker[0] == fence_character and len(marker) >= fence_length:
+                fence_character = ""
+                fence_length = 0
+        elif ending and not fence_character and content.strip() and not content.endswith(
+            ("  ", "\\")
+        ):
+            content += "  "
+        lines.append(content + ending)
+    return "".join(lines)
+
+
 class TerminalWriter:
     def __init__(
         self,
@@ -66,7 +96,7 @@ class TerminalWriter:
         provider: str = "llama",
         status_label: str | None = None,
     ) -> None:
-        self.console = Console(highlight=False)
+        self.console = Console(highlight=False, soft_wrap=True)
         self.structured_output = structured_output
         self.buffered = buffered
         self.status: Status | None = None
@@ -158,7 +188,7 @@ class TerminalWriter:
         if self.structured_output or self.buffered:
             return
 
-        markdown = Markdown(self.response)
+        markdown = Markdown(preserve_markdown_line_breaks(self.response))
         if not self.console.is_terminal:
             return
 
@@ -246,31 +276,38 @@ class TerminalWriter:
                         status if isinstance(status, str) else "unknown"
                     )
 
-    def finish(self) -> None:
+    def finish(self) -> bool:
         if self.status is not None:
             self.status.stop()
             self.status = None
-        if self.buffered:
-            sys.stdout.write(self.response)
-            return
-        elif self.structured_output and self.response:
+        structured_response: Any = None
+        if self.structured_output and self.response:
             try:
                 structured_response = json.loads(self.response)
             except json.JSONDecodeError as error:
                 print(f"Invalid structured output: {error}", file=sys.stderr)
-                self.console.print(self.response, markup=False)
-            else:
-                self.response = json.dumps(
-                    structured_response, ensure_ascii=False, indent=2
-                )
-                self.console.print(
-                    Syntax(self.response, "json", theme=JsonOutputTheme()),
-                    end="",
-                )
+                return False
+        if self.buffered:
+            sys.stdout.write(self.response)
+            return True
+        elif self.structured_output and self.response:
+            self.response = json.dumps(
+                structured_response, ensure_ascii=False, indent=2
+            )
+            self.console.print(
+                Syntax(
+                    self.response,
+                    "json",
+                    theme=JsonOutputTheme(),
+                    word_wrap=True,
+                ),
+                end="",
+                soft_wrap=False,
+            )
         elif self.live is not None:
             self.live.stop()
         elif self.response:
-            self.console.print(Markdown(self.response))
+            self.console.print(Markdown(preserve_markdown_line_breaks(self.response)))
         elif self.thinking:
             self.console.print()
 
@@ -328,6 +365,7 @@ class TerminalWriter:
                 style="dim",
                 markup=False,
             )
+        return True
 
 
 class GeminiInteractionCollector:
@@ -554,11 +592,75 @@ class GeminiInteractionCollector:
         return interaction
 
 
+class LlamaToolCallCollector:
+    def __init__(self) -> None:
+        self.calls: dict[int, dict[str, Any]] = {}
+
+    def consume(self, payload: dict[str, Any]) -> None:
+        choices = payload.get("choices")
+        if not isinstance(choices, list):
+            return
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            output = choice.get("delta") or choice.get("message")
+            tool_calls = output.get("tool_calls") if isinstance(output, dict) else None
+            if not isinstance(tool_calls, list):
+                continue
+            for position, call in enumerate(tool_calls):
+                if not isinstance(call, dict):
+                    continue
+                index = call.get("index", position)
+                if type(index) is not int:
+                    index = position
+                collected = self.calls.setdefault(
+                    index, {"id": "", "name": "", "arguments": ""}
+                )
+                call_id = call.get("id")
+                if isinstance(call_id, str) and call_id:
+                    collected["id"] = call_id
+                function = call.get("function")
+                if not isinstance(function, dict):
+                    continue
+                name = function.get("name")
+                if isinstance(name, str) and name:
+                    collected["name"] += name
+                arguments = function.get("arguments")
+                if isinstance(arguments, str):
+                    collected["arguments"] += arguments
+                elif isinstance(arguments, dict):
+                    collected["arguments"] = json.dumps(arguments)
+
+    def build(self, terminal: TerminalWriter) -> dict[str, Any]:
+        tool_calls = []
+        for index, call in sorted(self.calls.items()):
+            if not call["id"] or not call["name"]:
+                raise RuntimeError(f"Llama returned an incomplete tool call at index {index}")
+            try:
+                arguments = json.loads(call["arguments"] or "{}")
+            except json.JSONDecodeError as error:
+                raise RuntimeError(
+                    f"Llama returned incomplete arguments for tool call {call['id']}"
+                ) from error
+            if not isinstance(arguments, dict):
+                raise RuntimeError(
+                    f"Llama returned non-object arguments for tool call {call['id']}"
+                )
+            tool_calls.append(
+                {
+                    "id": call["id"],
+                    "name": call["name"],
+                    "arguments": arguments,
+                }
+            )
+        return {"tool_calls": tool_calls, "content": terminal.response}
+
+
 def render_event(
     data: str,
     terminal: TerminalWriter,
     provider: str = "llama",
-    collector: GeminiInteractionCollector | None = None,
+    collector: GeminiInteractionCollector | LlamaToolCallCollector | None = None,
 ) -> None:
     if not data or data == "[DONE]":
         return
@@ -747,11 +849,18 @@ def render_event(
         message = error.get("message", error) if isinstance(error, dict) else error
         raise RuntimeError(f"Llama API error: {message}")
 
+    if isinstance(collector, LlamaToolCallCollector):
+        collector.consume(payload)
+
     choices = payload.get("choices")
     if isinstance(choices, list):
         for choice in choices:
             if not isinstance(choice, dict):
                 continue
+            if choice.get("finish_reason") == "length":
+                raise RuntimeError(
+                    "Llama response was truncated because the generation limit was reached"
+                )
             output = choice.get("delta") or choice.get("message")
             if not isinstance(output, dict):
                 continue
@@ -806,11 +915,15 @@ def main() -> int:
         provider=args.provider,
         status_label=args.status_label,
     )
-    if args.interaction_file is not None and args.provider != "gemini":
-        parser.error("--interaction-file is only supported by the Gemini provider")
-    collector = (
-        GeminiInteractionCollector() if args.interaction_file is not None else None
-    )
+    if args.interaction_file is not None and args.provider == "grok":
+        parser.error("--interaction-file is not supported by the Grok provider")
+    collector: GeminiInteractionCollector | LlamaToolCallCollector | None = None
+    if args.interaction_file is not None:
+        collector = (
+            GeminiInteractionCollector()
+            if args.provider == "gemini"
+            else LlamaToolCallCollector()
+        )
     data_lines: list[str] = []
     raw_json_lines: list[str] = []
 
@@ -841,7 +954,13 @@ def main() -> int:
         render_event("\n".join(data_lines), terminal, args.provider, collector)
         if raw_json_lines:
             render_event("\n".join(raw_json_lines), terminal, args.provider, collector)
-        interaction_result = collector.build(terminal) if collector else None
+        interaction_result = (
+            collector.build(terminal)
+            if isinstance(collector, GeminiInteractionCollector)
+            else collector.build(terminal)
+            if isinstance(collector, LlamaToolCallCollector)
+            else None
+        )
         if (
             args.provider in ("gemini", "grok")
             and not terminal.response
@@ -852,7 +971,9 @@ def main() -> int:
         print(error, file=sys.stderr)
         return 1
     finally:
-        terminal.finish()
+        finish_success = terminal.finish()
+    if not finish_success:
+        return 1
     if args.response_file is not None:
         args.response_file.write_text(terminal.response, encoding="utf-8")
     if args.interaction_file is not None and interaction_result is not None:

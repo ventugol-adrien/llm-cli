@@ -5,14 +5,14 @@ SCRIPT_DIRECTORY="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 source "$SCRIPT_DIRECTORY/format.sh"
 USAGE="llm ${LLM_CLI_PROVIDER:-llama} \"message\" [options]
 	--search                Enable Gemini Google Search grounding or Grok web/X search
-	--tools NAME...         Register Gemini built-in or function tools
+	--tools NAME...         Register llama function or Gemini built-in/function tools
 	--image-gen             Generate an image with Grok (Grok only)
 	--buff                  Print the complete response after buffering it
 	--stream [true|false]   Stream the response (default true; false for Grok/Gemini)
 	--schema NAME           Use NAME.yaml from the output schema directory
   -m, --model MODEL        Override the backend model
   -i, --image, --images PATH... Attach local images or HTTP(S) URLs
-  -f, --files PATH...      Attach local text files or HTTP(S) URLs
+  -f, --files PATH...      Attach local text files or PDFs (or HTTP(S) URLs)
   -v, --verbose           Show request details
   -h, --help              Show this help
 Piped input is appended to the message. Use \"llm llama\" for llama.cpp models.
@@ -262,22 +262,23 @@ for tool_name in "${TOOL_NAMES[@]}"; do
 done
 
 if [[ ${#TOOL_NAMES[@]} -gt 0 ]]; then
-	if [[ "$PROVIDER" != gemini ]]; then
-		echo "--tools is only supported by the Gemini backend" >&2
+	if [[ "$PROVIDER" != gemini && "$PROVIDER" != llama ]]; then
+		echo "--tools is only supported by the llama and Gemini backends" >&2
 		exit 1
 	fi
 	if [[ "$IMAGE_GEN" == true ]]; then
 		echo "--tools cannot be combined with --image-gen" >&2
 		exit 1
 	fi
+	if [[ "$PROVIDER" == llama ]] &&
+		jq -se 'any(.[]; .type != "function")' < <(printf '%s\n' "${TOOL_DEFINITIONS[@]}") >/dev/null; then
+		echo "The llama backend supports function tools only" >&2
+		exit 1
+	fi
 fi
 
 if [[ "$SEARCH" == true && "$PROVIDER" != gemini && "$PROVIDER" != grok ]]; then
 	echo "--search is only supported by the Gemini and Grok backends" >&2
-	exit 1
-fi
-if [[ "$STREAM" == false && "$PROVIDER" == llama ]]; then
-	echo "--stream false is not supported by the llama backend" >&2
 	exit 1
 fi
 if [[ "$IMAGE_GEN" == true ]]; then
@@ -503,18 +504,24 @@ if [[ ${#TOOL_NAMES[@]} -gt 0 ]]; then
 	fi
 	INTERACTION_INDEX=0
 	while true; do
-		printf '%s' "$TOOL_HISTORY_JSON" >"$TOOL_HISTORY_FILE"
-		REQUEST_JSON=$(jq -c --slurpfile history "$TOOL_HISTORY_FILE" '.tool_history = $history[0]' <<<"$REQUEST_JSON")
+		if [[ "$PROVIDER" == llama ]]; then
+			REQUEST_JSON=$(jq -c --argjson history "$LLAMA_TOOL_MESSAGES" \
+				'.llama_tool_messages = $history' <<<"$REQUEST_JSON")
+		else
+			printf '%s' "$TOOL_HISTORY_JSON" >"$TOOL_HISTORY_FILE"
+			REQUEST_JSON=$(jq -c --slurpfile history "$TOOL_HISTORY_FILE" \
+				'.tool_history = $history[0]' <<<"$REQUEST_JSON")
+		fi
 		printf '%s' "$REQUEST_JSON" >"$REQUEST_FILE"
 		build_request
 		printf '%s' "$REQ" >"$REQUEST_FILE"
 		RAW_RESPONSE_FILE="$ASSET_TEMP_DIR/tool-response.json"
-		request_status="Waiting for Gemini"
+		request_status="Waiting for $PROVIDER"
 		if [[ "$INTERACTION_INDEX" -gt 0 ]]; then
-			request_status="Waiting for Gemini after tool results"
+			request_status="Waiting for $PROVIDER after tool results"
 		fi
 		if ! send_request | python3 "$SCRIPT_DIRECTORY/stream_response.py" \
-			--provider gemini \
+			--provider "$PROVIDER" \
 			--interaction-file "$RAW_RESPONSE_FILE" \
 			--status-label "$request_status" "${STREAM_OPTIONS[@]}"; then
 			if [[ -s "$RAW_RESPONSE_FILE" ]]; then
@@ -524,50 +531,85 @@ if [[ ${#TOOL_NAMES[@]} -gt 0 ]]; then
 					cat "$RAW_RESPONSE_FILE" >&2
 				fi
 			fi
-			echo "Gemini tool request failed" >&2
+			echo "$PROVIDER tool request failed" >&2
 			exit 1
 		fi
-		if ! jq -e 'type == "object" and (.steps | type == "array")' "$RAW_RESPONSE_FILE" >/dev/null; then
-			echo "Gemini tool response did not contain an interaction steps array" >&2
-			exit 1
-		fi
-		INTERACTION_STEPS=$(jq -c '.steps' "$RAW_RESPONSE_FILE")
-		TOOL_HISTORY_JSON=$(jq -c --slurpfile response "$RAW_RESPONSE_FILE" '. + $response[0].steps' <<<"$TOOL_HISTORY_JSON")
-		STEP_INDEX=0
-		while IFS= read -r interaction_step; do
-			if [[ -n "${AGENT_SESSION_ID:-}" ]]; then
-				db:insert_message assistant_step "$interaction_step" "$MESSAGE_METADATA" \
-					"turn:$REQ_ID:interaction:$INTERACTION_INDEX:step:$STEP_INDEX" "$REQ_ID"
+		if [[ "$PROVIDER" == llama ]]; then
+			if ! jq -e 'type == "object" and (.tool_calls | type == "array")' "$RAW_RESPONSE_FILE" >/dev/null; then
+				echo "Llama tool response did not contain a tool_calls array" >&2
+				exit 1
 			fi
-			STEP_INDEX=$((STEP_INDEX + 1))
-		done < <(jq -c '.[]' <<<"$INTERACTION_STEPS")
-		FUNCTION_CALLS=$(jq -c '[.[] | select(.type == "function_call")]' <<<"$INTERACTION_STEPS")
-		if [[ "$(jq 'length' <<<"$FUNCTION_CALLS")" -eq 0 ]]; then
-			exit 0
+			FUNCTION_CALLS=$(jq -c '[.tool_calls[] | {type:"function_call", id, name, arguments}]' "$RAW_RESPONSE_FILE")
+			if [[ "$(jq 'length' <<<"$FUNCTION_CALLS")" -eq 0 ]]; then
+				final_response=$(jq -r '.content // ""' "$RAW_RESPONSE_FILE")
+				if [[ -n "${AGENT_SESSION_ID:-}" && -n "$final_response" ]]; then
+					db:insert_message assistant "$final_response" "$MESSAGE_METADATA" \
+						"turn:$REQ_ID:assistant" "$REQ_ID"
+				fi
+				exit 0
+			fi
+			OPENAI_TOOL_CALLS=$(jq -c '
+				[.[] | {
+					id,
+					type: "function",
+					function: {name, arguments: (.arguments | tojson)}
+				}]
+			' <<<"$FUNCTION_CALLS")
+			LLAMA_ASSISTANT_STEP=$(jq -cn --argjson tool_calls "$OPENAI_TOOL_CALLS" \
+				'{type:"openai_tool_calls",tool_calls:$tool_calls}')
+			if [[ -n "${AGENT_SESSION_ID:-}" ]]; then
+				db:insert_message assistant_step "$LLAMA_ASSISTANT_STEP" "$MESSAGE_METADATA" \
+					"turn:$REQ_ID:interaction:$INTERACTION_INDEX:step:0" "$REQ_ID"
+			fi
+			LLAMA_ASSISTANT_MESSAGE=$(jq -cn --argjson tool_calls "$OPENAI_TOOL_CALLS" \
+				'{role:"assistant",tool_calls:$tool_calls}')
+			LLAMA_TOOL_MESSAGES=$(jq -c --argjson message "$LLAMA_ASSISTANT_MESSAGE" \
+				'. + [$message]' <<<"$LLAMA_TOOL_MESSAGES")
+		else
+			if ! jq -e 'type == "object" and (.steps | type == "array")' "$RAW_RESPONSE_FILE" >/dev/null; then
+				echo "Gemini tool response did not contain an interaction steps array" >&2
+				exit 1
+			fi
+			INTERACTION_STEPS=$(jq -c '.steps' "$RAW_RESPONSE_FILE")
+			TOOL_HISTORY_JSON=$(jq -c --slurpfile response "$RAW_RESPONSE_FILE" \
+				'. + $response[0].steps' <<<"$TOOL_HISTORY_JSON")
+			STEP_INDEX=0
+			while IFS= read -r interaction_step; do
+				if [[ -n "${AGENT_SESSION_ID:-}" ]]; then
+					db:insert_message assistant_step "$interaction_step" "$MESSAGE_METADATA" \
+						"turn:$REQ_ID:interaction:$INTERACTION_INDEX:step:$STEP_INDEX" "$REQ_ID"
+				fi
+				STEP_INDEX=$((STEP_INDEX + 1))
+			done < <(jq -c '.[]' <<<"$INTERACTION_STEPS")
+			FUNCTION_CALLS=$(jq -c '[.[] | select(.type == "function_call")]' <<<"$INTERACTION_STEPS")
+			if [[ "$(jq 'length' <<<"$FUNCTION_CALLS")" -eq 0 ]]; then
+				exit 0
+			fi
 		fi
 		STOP_TOOL_EXECUTION=false
 		while IFS= read -r function_call; do
 			call_name=$(jq -er '.name | strings | select(length > 0)' <<<"$function_call") || {
-				echo "Gemini returned a function call without a name" >&2
+				echo "$PROVIDER returned a function call without a name" >&2
 				exit 1
 			}
 			call_id=$(jq -er '.id | strings | select(length > 0)' <<<"$function_call") || {
-				echo "Gemini returned a function call without an id" >&2
+				echo "$PROVIDER returned a function call without an id" >&2
 				exit 1
 			}
 			call_arguments=$(jq -ce '.arguments | select(type == "object")' <<<"$function_call") || {
-				echo "Gemini returned invalid arguments for tool $call_name" >&2
+				echo "$PROVIDER returned invalid arguments for tool $call_name" >&2
 				exit 1
 			}
 			selected=false
 			for tool_name in "${FUNCTION_TOOL_NAMES[@]}"; do
 				if [[ "$tool_name" == "$call_name" ]]; then
+	LLAMA_TOOL_MESSAGES='[]'
 					selected=true
 					break
 				fi
 			done
 			if [[ "$selected" != true ]]; then
-				echo "Gemini requested an unregistered tool: $call_name" >&2
+				echo "$PROVIDER requested an unregistered tool: $call_name" >&2
 				exit 1
 			fi
 			tool_executable="$SCRIPT_DIRECTORY/tool_execs/$call_name.sh"
@@ -629,15 +671,24 @@ if [[ ${#TOOL_NAMES[@]} -gt 0 ]]; then
 					call_id: $call_id,
 					result: [{type: "text", text: ($result[0] | tojson)}]
 				}' >"$function_result_file"
-			TOOL_HISTORY_JSON=$(jq -c --slurpfile result "$function_result_file" \
-				'. + $result' <<<"$TOOL_HISTORY_JSON")
+			if [[ "$PROVIDER" == llama ]]; then
+				llama_tool_message=$(jq -cn \
+					--arg call_id "$call_id" \
+					--rawfile content "$tool_result_file" \
+					'{role:"tool",tool_call_id:$call_id,content:($content | rtrimstr("\n"))}')
+				LLAMA_TOOL_MESSAGES=$(jq -c --argjson message "$llama_tool_message" \
+					'. + [$message]' <<<"$LLAMA_TOOL_MESSAGES")
+			else
+				TOOL_HISTORY_JSON=$(jq -c --slurpfile result "$function_result_file" \
+					'. + $result' <<<"$TOOL_HISTORY_JSON")
+			fi
 			if [[ -n "${AGENT_SESSION_ID:-}" ]]; then
 				db:insert_message tool_result "$(cat "$function_result_file")" "$MESSAGE_METADATA" \
 					"turn:$REQ_ID:result:$call_id" "$REQ_ID"
 			fi
 		done < <(jq -c '.[]' <<<"$FUNCTION_CALLS")
 		if [[ "$STOP_TOOL_EXECUTION" == true ]]; then
-			echo "One or more Gemini tool calls were not executed" >&2
+			echo "One or more $PROVIDER tool calls were not executed" >&2
 			exit 1
 		fi
 		INTERACTION_INDEX=$((INTERACTION_INDEX + 1))
