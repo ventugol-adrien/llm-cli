@@ -431,10 +431,29 @@ if [[ ${#FILES[@]} -gt 0 ]]; then
 			echo "File not found: $file" >&2
 			exit 1
 		fi
-		REQUEST_JSON=$(jq -c \
-			--arg path "$file" \
-			--rawfile content "$file_source" \
-			'. + { files: ((.files // []) + [{ path: $path, content: $content }]) }' <<<"$REQUEST_JSON")
+		if ! command -v file >/dev/null 2>&1; then
+			echo "The file command is required to identify PDF attachments" >&2
+			exit 1
+		fi
+		file_mime_type=$(file --brief --mime-type -- "$file_source")
+		if [[ "$file_mime_type" == application/pdf ]]; then
+			if [[ "$PROVIDER" != gemini ]]; then
+				echo "PDF attachments require the Gemini backend; OCR the PDF to text for other backends" >&2
+				exit 1
+			fi
+			encoded_pdf="$ASSET_TEMP_DIR/encoded-pdf-$(date +%s%N)"
+			base64 -w 0 "$file_source" >"$encoded_pdf"
+			REQUEST_JSON=$(jq -c \
+				--arg path "$file" \
+				--arg mime_type "$file_mime_type" \
+				--rawfile data "$encoded_pdf" \
+				'. + { pdfs: ((.pdfs // []) + [{ path: $path, mime_type: $mime_type, data: $data }]) }' <<<"$REQUEST_JSON")
+		else
+			REQUEST_JSON=$(jq -c \
+				--arg path "$file" \
+				--rawfile content "$file_source" \
+				'. + { files: ((.files // []) + [{ path: $path, content: $content }]) }' <<<"$REQUEST_JSON")
+		fi
 	done
 fi
 
@@ -523,6 +542,13 @@ if [[ ${#TOOL_NAMES[@]} -gt 0 ]]; then
 		if ! send_request | python3 "$SCRIPT_DIRECTORY/stream_response.py" \
 			--provider "$PROVIDER" \
 			--interaction-file "$RAW_RESPONSE_FILE" \
+		.[-1].content += [
+			($request.pdfs // [])[] | {
+				type: "document",
+				mime_type: .mime_type,
+				data: .data
+			}
+		] |
 			--status-label "$request_status" "${STREAM_OPTIONS[@]}"; then
 			if [[ -s "$RAW_RESPONSE_FILE" ]]; then
 				if jq -e 'has("error")' "$RAW_RESPONSE_FILE" >/dev/null; then

@@ -115,6 +115,25 @@ def _build_input(
             raise ValueError("Gemini image attachment requires string data and mime_type")
         parts.append(interactions.ImageContent.model_validate(image))
 
+    pdfs = request.get("pdfs", [])
+    if not isinstance(pdfs, list):
+        raise ValueError("Gemini PDF attachments must be an array")
+    for pdf in pdfs:
+        if not isinstance(pdf, dict):
+            raise ValueError("Gemini PDF attachment must be an object")
+        data = pdf.get("data")
+        mime_type = pdf.get("mime_type")
+        if not isinstance(data, str) or mime_type != "application/pdf":
+            raise ValueError(
+                "Gemini PDF attachment requires string data and mime_type application/pdf"
+            )
+        parts.append(
+            interactions.DocumentContent(
+                data=data,
+                mime_type=mime_type,
+            )
+        )
+
     for item in files:
         if not isinstance(item, dict):
             raise ValueError("Gemini file attachment must be an object")
