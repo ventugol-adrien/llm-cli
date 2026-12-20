@@ -12,9 +12,11 @@ search, structured JSON output, image generation, and session history.
 - `curl`, `jq`, and `uuidgen`
 - `tail` and `xargs` for the `read` tool
 - `yq` to use JSON schemas
-- `file` and `base64` when attaching images
+- `file` when attaching files or images; `base64` when attaching images or PDFs
 - `secret-tool` to use Gemini or Grok
 - `sqlite3` when session history is enabled
+- A llama-server OpenAI-compatible `/v1/embeddings` endpoint returning
+  embeddings when session snippet retrieval is enabled
 - `notify-send` for Grok image-generation notifications
 
 Set up the pinned Python environment and install dependencies from the
@@ -62,7 +64,16 @@ Attach local files or images (or HTTP(S) URLs):
 ```bash
 ./bin/llm.sh 'Describe this picture' --images photo.png
 ./bin/llm.sh gemini 'Summarize the report' --files report.txt
+./bin/llm.sh gemini 'Summarize this scanned report' --files report.pdf
 ```
+
+Gemini PDFs are sent as native `document` inputs through the Interactions API,
+not inserted into the text prompt. PDF attachments require the Gemini backend;
+use local OCR to create a text file for other backends.
+
+Gemini PDFs are sent as native `application/pdf` inline data rather than prompt
+text. PDF attachments require the Gemini backend and cannot be combined with
+`--search` or `--tools`; use local OCR to create a text file for other backends.
 
 Use provider-specific features:
 
@@ -80,18 +91,19 @@ Use provider-specific features:
 --buff                  Buffer the response before printing it
 --stream [true|false]   Control streaming (default: true)
 --schema NAME           Use NAME.yaml for structured JSON output
---tools NAME...         Register Gemini built-in or function tools
+--tools NAME...         Register llama function or Gemini built-in/function tools
 -m, --model MODEL       Override the provider model
 -i, --image, --images PATH... Attach one or more images
--f, --files PATH...     Attach one or more text files
+-f, --files PATH...     Attach text files or PDFs
 -v, --verbose           Print request details
 -h, --help              Show help
 ```
 
-`--stream false` is supported by Gemini and Grok, but not llama. Search is
+`--stream false` is supported by all three backends. Search is
 available for Gemini and Grok; image generation is Grok-only and cannot be
 combined with search, schemas, or attachments.
-`--tools` is supported by Gemini and uses streaming requests to process
+`--tools` supports local function tools on llama and Gemini; Gemini also
+supports built-in Google Search. Both backends use streaming requests to process
 function calls. Interactive terminals show a spinner while waiting for model
 responses, then display progress steps for execution. The confirmation view
 shows the requesting provider and tool name, the executable path in muted
@@ -195,6 +207,10 @@ Defaults describe an invocation without an override.
 | `SYSTEM` | Built-in Markdown instructions and generated machine context | A nonempty value replaces the default system prompt, without appending machine context. Unset or empty retains the default. Gemini still appends its existing provider-specific Bash/Python and credential-handling instructions. |
 | `AGENT_SESSION_ID` | Unset; history disabled | Nonempty session identifier enables SQLite history and reuses that session across requests. Unset or empty disables history. Sourcing [`lib/llm-cli.sh`](./lib/llm-cli.sh) generates and exports a UUID if the value is unset or empty. |
 | `LLM_HISTORY_LIMIT` | Empty; all stored messages | Maximum stored message rows loaded into a request when history is enabled. Use a nonnegative integer; `0` loads no previous messages. This is not a token or turn limit and does not stop new messages being stored. |
+| `LLM_MAX_SNIPPETS` | `0`; retrieval disabled | Maximum number of indexed session snippets added as untrusted context to each chat request. Requires an indexed RAG database and a running embedding endpoint. |
+| `LLM_CLIENT_EMBEDDING_BASE_URL` | Unset | Base URL for the OpenAI-compatible embeddings API, such as a llama-server URL. |
+| `LLM_CLIENT_EMBEDDING_API_KEY` | Unset | Optional bearer token for the embeddings API. |
+| `LLM_CLIENT_DB_PATH` | Resolved by `db_path` to `$HOME/.local/share/llm-cli/.db` | SQLite session-history database shared by the Bash client and Python tools. |
 | `LLM_CLI_HOOKS` | `$LLM_CLI_CONFIG/hooks` | Directory containing the four lifecycle `.sh` hooks. A profile can redirect subsequent hook loading. Directory creation happens before the profile is sourced, so a replacement directory set inside a profile must already exist. |
 
 `LLAMA_URL` is unused by Gemini and Grok. Select a different llama server by
@@ -209,6 +225,7 @@ LLM_CLI_TOOL_DIR="$HOME/.config/llm-cli/coding-tools"
 SYSTEM='You are a coding assistant. Give concise, actionable answers in Markdown.'
 AGENT_SESSION_ID='coding'
 LLM_HISTORY_LIMIT=20
+LLM_MAX_SNIPPETS=4
 ```
 
 When history is enabled, [`lib/db.sh`](./lib/db.sh) also sources every `*.env`
@@ -282,7 +299,7 @@ There is also no API-key environment override: Gemini and Grok always use
 
 | Provider | Default model | Notes |
 | --- | --- | --- |
-| llama | `qwen3.5-4bunc` | Uses the OpenAI-compatible chat completions API at `$LLAMA_URL/v1/chat/completions`; the base URL defaults to `http://localhost:8080`. Select another router preset with `LLM_MODEL_NAME` or `--model`. |
+| llama | `qwen3.5-4bunc` | Uses the OpenAI-compatible chat completions API at `$LLAMA_URL/v1/chat/completions`; supports JSON-schema output and local function tools. The base URL defaults to `http://localhost:8080`. Select another router preset with `LLM_MODEL_NAME` or `--model`. |
 | Gemini | `gemini-flash-latest` | Uses the Gemini Interactions API and can enable Google Search grounding. |
 | Grok | `grok-4.7` | Uses the xAI API; supports web/X search. Image generation defaults to `grok-imagine-image-2.0`. |
 
@@ -334,14 +351,15 @@ LLM_MODEL_NAME=qwen3.5-4bunc
 
 When `AGENT_SESSION_ID` is set, prompts and responses are stored in
 `$HOME/.local/share/llm-cli/.db` and included in subsequent requests for that
-session. Tool-enabled Gemini turns store their model steps, tool results, and
-confirmation decisions in the same `messages` table. Event keys in message
+session. Tool-enabled llama and Gemini turns store their model steps, tool
+results, and confirmation decisions in the same `messages` table. Event keys in message
 metadata make those records idempotent; confirmation records are kept locally
 but are not sent to providers. Grok replays the same session in order, including
-Gemini answers, thinking summaries, function calls, and tool results. Tool
+Gemini answers, thinking summaries, function calls, and tool results. Llama
+replays function calls and results using OpenAI-compatible chat history. Tool
 events are translated to xAI Responses history items; Gemini thought signatures
 are omitted. This replays past tool activity, but does not enable new local
-function calls for Grok (`--tools` remains Gemini-only).
+function calls for Grok.
 Source [`lib/llm-cli.sh`](./lib/llm-cli.sh) to
 generate a UUID when `AGENT_SESSION_ID` is unset:
 
@@ -352,6 +370,69 @@ source ./lib/llm-cli.sh
 
 Without `AGENT_SESSION_ID`, requests are sent without stored conversation
 history.
+
+### Session snippet retrieval
+
+Session retrieval is disabled by default. To index exported sessions, install
+the project dependencies, configure an OpenAI-compatible embeddings endpoint,
+export session logs, then ingest them:
+
+```bash
+export LLM_CLIENT_EMBEDDING_BASE_URL='https://llm.example'
+export EMBEDDING_MODEL='model-id-loaded-for-embeddings'
+export SESSION_ID='your-session-id'
+SESSION_EXPORT_DIR="$HOME/.local/share/llm_client/session-export"
+uv run export "$SESSION_ID" md --output "$SESSION_EXPORT_DIR"
+uv run ingest --model "$EMBEDDING_MODEL" "$SESSION_EXPORT_DIR"
+```
+
+Set `LLM_MAX_SNIPPETS` to a positive integer in a profile or the environment to
+include that many relevant snippets in each chat request. Snippets are added to
+the system prompt as untrusted reference material, not conversation history;
+retrieval works independently of `AGENT_SESSION_ID`. New session exports can be
+ingested by rerunning the command. Ingestion and search are separate commands:
+`ingest --model MODEL PATH` indexes a Markdown log or all logs under a
+directory, excluding assistant thought summaries by default. Pass
+`--include-thoughts` to ingest them, and `search QUERY` searches the existing
+index.
+Search combines cosine-vector and BM25 full-text rankings using Reciprocal Rank
+Fusion (RRF). Use `search --sim-thold VALUE` to filter the vector candidates by
+minimum cosine similarity; lexical matches can still be returned. Pass
+`--model MODEL` to filter results by the message's LLM model. The embedding
+model is selected automatically from the index and should not be passed to
+`search --model`. Use `--chunk-types answer tool` to restrict results to one or
+more chunk types (`question`, `answer`, `tool`, or `thought`); without this
+option, all types are searched. Lexical queries OR the remaining terms after common English
+stopwords and punctuation are removed; the FTS index uses Porter stemming.
+Use `search --json QUERY` to return each snippet with its `cosine_similarity`
+(null when not in the vector results), `bm25_score` (null when not in lexical
+results), `rrf_score`, `chunk_type`, `chunk_index`, and `context_header`.
+The snippet index shares the session-history database, configurable with
+`LLM_CLIENT_DB_PATH`. Each chunk stores its embedding model and vector
+without a fixed dimension. Search computes exact cosine similarity across
+chunks with a matching embedding model, alongside the BM25 text ranking.
+Each chunk also stores a `context_header` built from the active question and
+nearest Markdown heading; this header is prepended to the chunk when generating
+its embedding. `chunk_type` is `question`, `answer`, `tool`, or `thought`, and
+`chunk_index` increases in document order. Existing RAG tables without these
+columns must be dropped and re-ingested; they are not migrated.
+Markdown exports preserve message IDs so indexed chunks can refer back to their
+source messages.
+To use llama-server's OpenAI-compatible embeddings endpoint, set
+`LLM_CLIENT_EMBEDDING_BASE_URL` to its base URL (do not append
+`/v1/embeddings`). Set `LLM_CLIENT_EMBEDDING_API_KEY` only if the server
+requires bearer authentication. The selected server model must return
+non-empty embeddings. Keep the embedding model consistent for an index;
+use a fresh database via `LLM_CLIENT_DB_PATH` to switch models, then re-ingest
+sessions. Existing indexes using the previous fixed-dimension schema are not
+migrated; use a fresh database path for the variable-dimension schema. Example:
+
+```bash
+export LLM_CLIENT_EMBEDDING_BASE_URL=https://llm.example
+export EMBEDDING_MODEL='model-id-loaded-for-embeddings'
+uv run ingest --model "$EMBEDDING_MODEL" "$SESSION_EXPORT"
+uv run search --limit 5 "a relevant question"
+```
 
 By default, system instructions include the local Linux kernel, operating
 system, current user, CPU and GPU (when detected), and current working directory
@@ -375,6 +456,16 @@ Management commands use the same `LLAMA_SOCKET` or `LLAMA_URL` as llama prompts.
 after defining `LLAMA_URL` in `profiles/remote.env`, use
 `./bin/llm.sh --profile remote manage status` to manage that server.
 
+## Printing session history
+
+Use the `print_sessions` subcommand to print one or more session histories.
+Positional session IDs override `SESSIONS_TO_PRINT`:
+
+```bash
+./bin/llm.sh print_sessions session-id
+SESSIONS_TO_PRINT=session-id ./bin/llm.sh print_sessions
+```
+
 With router autoload enabled, selecting a model in a prompt is sufficient to load it:
 
 ```bash
@@ -395,17 +486,19 @@ Register a tool by name. Tool YAML files are searched in this order:
 
 The first matching `NAME.yaml` is used. A profile can set `LLM_CLI_TOOL_DIR`
 without removing the fallback directories. This configures definitions only;
-tool executable paths remain unchanged. Only `type: function` tools require a
-matching executable at `libexec/tool_execs/NAME.sh`; each function call is shown
-by the confirmation runner before execution. Built-in `type: google_search`
-tools run on Gemini and need no local executable or execution approval.
+tool executable paths remain unchanged. Local `type: function` tools work on
+llama and Gemini and require a matching executable at
+`libexec/tool_execs/NAME.sh`; each function call is shown by the confirmation
+runner before execution. Built-in `type: google_search` tools run on Gemini and
+need no local executable or execution approval.
 
 The included search configuration can be registered with `--tools search`,
 or combined with local functions using `--tools search read`.
 
-For example, the included `read` tool can be used with Gemini:
+For example, the included `read` tool can be used with llama or Gemini:
 
 ```bash
+./bin/llm.sh llama 'Summarize the notes in notes.txt' --tools read
 ./bin/llm.sh gemini 'Summarize the notes in notes.txt' --tools read
 ```
 
