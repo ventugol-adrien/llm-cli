@@ -9,6 +9,10 @@ export HOME="$TEST_DIRECTORY/home"
 unset AGENT_SESSION_ID
 unset LLM_CLI_CONFIG LLM_CLI_PROFILE_DIR LLM_CLI_HOOKS PROFILE
 unset LLAMA_URL LLAMA_SOCKET LLM_MODEL_NAME SYSTEM LLM_CLI_TOOL_DIR
+unset LLM_MAX_SNIPPETS LLM_CLIENT_DB_PATH
+source "$ROOT/lib/utils.sh"
+db_path >/dev/null
+TEST_DB="$LLM_CLIENT_DB_PATH"
 mkdir -p "$TEST_DIRECTORY/schemas"
 printf '%s\n' \
 	'type: object' \
@@ -48,6 +52,7 @@ cp "$TEST_DIRECTORY/tool fixtures/"*.yaml "$HOME/dev/llm-cli/.config/tools/"
 
 printf 'file content\nwith "quotes"\n' >"$TEST_DIRECTORY/notes.txt"
 printf 'another file\n' >"$TEST_DIRECTORY/notes [1].txt"
+printf '%%PDF-1.4\n%% test PDF attachment\n' >"$TEST_DIRECTORY/report.pdf"
 read_arguments=$(jq -cn --arg first "$TEST_DIRECTORY/notes.txt" \
 	--arg second "$TEST_DIRECTORY/notes [1].txt" '{paths:[$first,$second]}')
 bash "$ROOT/libexec/tool_execs/read.sh" "$read_arguments" >"$TEST_DIRECTORY/read-output"
@@ -137,6 +142,7 @@ curl() {
 		case "$url" in
 		*/image.png) cp "$TEST_DIRECTORY/image.png" "$output" ;;
 		*/notes.txt) cp "$TEST_DIRECTORY/notes.txt" "$output" ;;
+		*/report.pdf) cp "$TEST_DIRECTORY/report.pdf" "$output" ;;
 		*) return 22 ;;
 		esac
 		return
@@ -249,7 +255,55 @@ curl() {
 			printf '%s' 'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":4,"output_tokens":6,"total_tokens":10}}}'
 		fi
 	else
-		if jq -e '.response_format' "$TEST_DIRECTORY/request.json" >/dev/null 2>&1; then
+		if ! jq -e '.stream' "$TEST_DIRECTORY/request.json" >/dev/null 2>&1; then
+			if [[ "${LLAMA_TOOL_TEST_MODE:-false}" == true ]] &&
+				jq -e '(.tools | length) > 0' "$TEST_DIRECTORY/request.json" >/dev/null 2>&1; then
+				local request_number=0
+				if [[ -f "$TEST_DIRECTORY/llama_tool_request_number" ]]; then
+					request_number=$(<"$TEST_DIRECTORY/llama_tool_request_number")
+				fi
+				request_number=$((request_number + 1))
+				printf '%s' "$request_number" >"$TEST_DIRECTORY/llama_tool_request_number"
+				cp "$TEST_DIRECTORY/request.json" "$TEST_DIRECTORY/llama-tool-request-$request_number.json"
+				local tool_arguments
+				tool_arguments=$(jq -cn --arg path "$TEST_DIRECTORY/notes.txt" '{paths:[$path]}')
+				if jq -e 'any(.messages[]; .role == "tool")' "$TEST_DIRECTORY/request.json" >/dev/null; then
+					printf '%s' "$(jq -cn --arg content '{"result":true}' \
+						'{choices:[{message:{role:"assistant",content:$content}}],usage:{completion_tokens:2,total_tokens:6}}')"
+				else
+					printf '%s' "$(jq -cn --arg arguments "$tool_arguments" \
+						'{choices:[{message:{role:"assistant",tool_calls:[{id:"llama-call-1",type:"function",function:{name:"read",arguments:$arguments}}]}}],usage:{completion_tokens:1,total_tokens:4}}')"
+				fi
+			elif jq -e '.response_format' "$TEST_DIRECTORY/request.json" >/dev/null 2>&1; then
+				printf '%s' "$(jq -cn --arg content '{"result":true}' \
+					'{choices:[{message:{role:"assistant",content:$content}}],usage:{completion_tokens:2,total_tokens:6}}')"
+			else
+				printf '%s' '{"choices":[{"message":{"role":"assistant","content":"**Hello** world"}}],"usage":{"completion_tokens":3,"total_tokens":10}}'
+			fi
+		elif [[ "${LLAMA_TOOL_TEST_MODE:-false}" == true ]] &&
+			jq -e '(.tools | length) > 0' "$TEST_DIRECTORY/request.json" >/dev/null 2>&1; then
+			local request_number=0
+			if [[ -f "$TEST_DIRECTORY/llama_tool_request_number" ]]; then
+				request_number=$(<"$TEST_DIRECTORY/llama_tool_request_number")
+			fi
+			request_number=$((request_number + 1))
+			printf '%s' "$request_number" >"$TEST_DIRECTORY/llama_tool_request_number"
+			cp "$TEST_DIRECTORY/request.json" "$TEST_DIRECTORY/llama-tool-request-$request_number.json"
+			if jq -e 'any(.messages[]; .role == "tool")' "$TEST_DIRECTORY/request.json" >/dev/null; then
+				printf 'data: %s\n\n' \
+					'{"choices":[{"delta":{"content":"{\"result\":true}"}}]}'
+				printf '%s\n\n' 'data: [DONE]'
+			else
+				printf 'data: %s\n\n' "$(jq -cn \
+					'{choices:[{delta:{tool_calls:[{index:0,id:"llama-call-1",type:"function",function:{name:"re",arguments:"{\"paths\":[\""}}]}}]}')"
+				printf 'data: %s\n\n' "$(jq -cn --arg path "$TEST_DIRECTORY/notes.txt" \
+					'{choices:[{delta:{tool_calls:[{index:0,function:{name:"ad",arguments:$path}}]}}]}')"
+				printf 'data: %s\n\n' "$(jq -cn \
+					'{choices:[{delta:{tool_calls:[{index:0,function:{arguments:"\"]}"}}]}}]}')"
+				printf '%s\n\n' 'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}' \
+					'data: [DONE]'
+			fi
+		elif jq -e '.response_format' "$TEST_DIRECTORY/request.json" >/dev/null 2>&1; then
 			printf 'data: %s\n\n' "$(jq -cn --arg content '{"result":true}' \
 				'{choices:[{delta:{content:$content}}]}')"
 		else
@@ -258,7 +312,9 @@ curl() {
 				'data: {"choices":[{"delta":{"content":"**Hello**"}}]}' \
 				'data: {"choices":[{"delta":{"content":" world"}}]}'
 		fi
-		printf '%s\n\n' 'data: {"choices":[],"usage":{"completion_tokens":3,"total_tokens":10}}' 'data: [DONE]'
+		if jq -e '.stream' "$TEST_DIRECTORY/request.json" >/dev/null 2>&1; then
+			printf '%s\n\n' 'data: {"choices":[],"usage":{"completion_tokens":3,"total_tokens":10}}' 'data: [DONE]'
+		fi
 	fi
 }
 export -f curl notify-send secret-tool
@@ -299,6 +355,12 @@ rg -q -- '--image-gen' "$TEST_DIRECTORY/output"
 rg -q -- '--buff' "$TEST_DIRECTORY/output"
 rg -q -- '--schema' "$TEST_DIRECTORY/output"
 rg -q -- '--tools' "$TEST_DIRECTORY/output"
+if LLM_MAX_SNIPPETS=invalid ask llama 'Invalid snippet count' \
+	</dev/null >"$TEST_DIRECTORY/output" 2>"$TEST_DIRECTORY/error"; then
+	echo 'Expected invalid LLM_MAX_SNIPPETS to fail' >&2
+	exit 1
+fi
+rg -q 'LLM_MAX_SNIPPETS must be a nonnegative integer' "$TEST_DIRECTORY/error"
 bash "$ROOT/bin/llm.sh" --help >"$TEST_DIRECTORY/output"
 rg -q 'llama\|gemini\|grok' "$TEST_DIRECTORY/output"
 printf 'piped "context"\n' | ask grok 'Hello' --verbose >"$TEST_DIRECTORY/output" 2>"$TEST_DIRECTORY/error"
@@ -355,6 +417,19 @@ rg -q 'Thinking\.\.\.' "$TEST_DIRECTORY/output"
 assert_request '.messages[0].role == "system" and (.messages[0].content | contains("CommonMark")) and (.messages[0].content as $system | ["Linux kernel:", "Operating system:", "USER environment variable:", "Current user:", "CPU:", "GPU:", "Current working directory:"] | all(.[]; . as $label | $system | contains($label))) and .messages[-1] == {role: "user", content: "Hello"} and .temperature == 0.6 and (has("max_tokens") | not) and .stream == true and .stream_options.include_usage == true and .model == "qwen3.5-4bunc"'
 [[ "$(<"$TEST_DIRECTORY/url")" == 'http://localhost:8080/v1/chat/completions' ]]
 rg -q '^TTFT: .* \| TPS: .* \| Total tokens: 10$' "$TEST_DIRECTORY/output"
+ask llama --stream false 'Non-streaming llama response' </dev/null >"$TEST_DIRECTORY/output"
+assert_request '.stream == false and (has("stream_options") | not) and .messages[-1].content == "Non-streaming llama response"'
+rg -q 'Hello.*world' "$TEST_DIRECTORY/output"
+rg -q 'Total tokens: 10$' "$TEST_DIRECTORY/output"
+ask llama --stream=false --schema boolean 'Non-streaming structured llama response' \
+	</dev/null >"$TEST_DIRECTORY/output"
+assert_request '.stream == false and (has("stream_options") | not) and .response_format.json_schema.name == "boolean"'
+rg -q '^\{$' "$TEST_DIRECTORY/output"
+rg -q '^  "result": true$' "$TEST_DIRECTORY/output"
+ask llama --stream=false --buff 'Buffered non-streaming llama response' \
+	</dev/null >"$TEST_DIRECTORY/output"
+assert_request '.stream == false and (has("stream_options") | not)'
+[[ "$(<"$TEST_DIRECTORY/output")" == '**Hello** world' ]]
 ask llama 'Select a model' --model qwen-test </dev/null >"$TEST_DIRECTORY/output"
 assert_request '.model == "qwen-test"'
 LLM_MODEL_NAME=environment-model ask llama 'Environment model' </dev/null >"$TEST_DIRECTORY/output"
@@ -534,6 +609,21 @@ printf '%s' '{"choices":[{"message":{"role":"assistant","content":"The answer is
 printf '%s' '{"choices":[{"message":{"role":"assistant","content":"The answer is 4.","reasoning_content":"Thinking"}}],"usage":{"completion_tokens":2,"total_tokens":18}}' |
 	python3 "$ROOT/libexec/stream_response.py" --provider llama >"$TEST_DIRECTORY/output"
 rg -q '^TTFT: .* \| TPS: .* \| Total tokens: 18$' "$TEST_DIRECTORY/output"
+if printf '%s\n\n' 'data: {"choices":[{"delta":{"content":"{\"result\":"},"finish_reason":"length"}]}' |
+	python3 "$ROOT/libexec/stream_response.py" --provider llama --structured-output \
+	>"$TEST_DIRECTORY/output" 2>"$TEST_DIRECTORY/error"; then
+	echo 'Expected llama length finish reason to fail' >&2
+	exit 1
+fi
+rg -q 'Llama response was truncated because the generation limit was reached' "$TEST_DIRECTORY/error"
+if printf '%s\n\n' 'data: {"choices":[{"delta":{"content":"{\"result\":"}}]}' |
+	python3 "$ROOT/libexec/stream_response.py" --provider llama --structured-output \
+	>"$TEST_DIRECTORY/output" 2>"$TEST_DIRECTORY/error"; then
+	echo 'Expected incomplete llama structured output to fail' >&2
+	exit 1
+fi
+rg -q 'Invalid structured output' "$TEST_DIRECTORY/error"
+[[ ! -s "$TEST_DIRECTORY/output" ]]
 
 printf 'piped "context"\n' | ask gemini 'Hello' --verbose >"$TEST_DIRECTORY/output" 2>"$TEST_DIRECTORY/error"
 [[ "$(<"$TEST_DIRECTORY/url")" == 'https://generativelanguage.googleapis.com/v1beta/interactions' ]]
@@ -562,6 +652,23 @@ if rg -q 'requestStartedAt|TTFT:' "$TEST_DIRECTORY/output"; then
 	echo 'Buffered Gemini response was preprocessed' >&2
 	exit 1
 fi
+ask gemini 'Summarize this scan' --files "$TEST_DIRECTORY/report.pdf" >"$TEST_DIRECTORY/output"
+[[ "$(<"$TEST_DIRECTORY/url")" == 'https://generativelanguage.googleapis.com/v1beta/interactions' ]]
+assert_request '.input[0].text == "Summarize this scan" and .input[1].type == "document" and .input[1].mime_type == "application/pdf" and .input[1].data == "JVBERi0xLjQKJSB0ZXN0IFBERiBhdHRhY2htZW50Cg==" and (.system_instruction | contains("CommonMark"))'
+rg -q 'Hello.*world' "$TEST_DIRECTORY/output"
+rg -q 'Total tokens: 10$' "$TEST_DIRECTORY/output"
+ask gemini --stream false 'Summarize this scan' --files "$TEST_DIRECTORY/report.pdf" >"$TEST_DIRECTORY/output"
+[[ "$(<"$TEST_DIRECTORY/url")" == 'https://generativelanguage.googleapis.com/v1beta/interactions' ]]
+assert_request '.input[1].type == "document" and .stream == false'
+rg -q 'Hello.*world' "$TEST_DIRECTORY/output"
+ask gemini --schema boolean 'Return a result for this scan' --files "$TEST_DIRECTORY/report.pdf" >"$TEST_DIRECTORY/output"
+assert_request '.response_format.schema.type == "object" and .input[1].type == "document"'
+rg -q '^\{$' "$TEST_DIRECTORY/output"
+rg -q '^  "result": true$' "$TEST_DIRECTORY/output"
+ask gemini --search 'Search this scan' --files "$TEST_DIRECTORY/report.pdf" >"$TEST_DIRECTORY/output"
+assert_request '.tools == [{type:"google_search"}] and .input[1].type == "document"'
+expect_failure grok 'Summarize this scan' --files "$TEST_DIRECTORY/report.pdf"
+rg -q 'PDF attachments require the Gemini backend' "$TEST_DIRECTORY/error"
 head -c 200000 /dev/zero | tr '\0' x | ask gemini --schema boolean 'Large input' >"$TEST_DIRECTORY/output"
 assert_request '(.input[0].text | length == 200013 and endswith(("x" * 200000))) and .response_format.schema.type == "object"'
 
@@ -631,16 +738,94 @@ assert_request '.response_format == {type: "json_schema", json_schema: {name: "b
 rg -q '^\{$' "$TEST_DIRECTORY/output"
 rg -q '^  "result": true$' "$TEST_DIRECTORY/output"
 
+export AGENT_SESSION_ID='llama-tool-session'
+export LLAMA_TOOL_TEST_MODE=true
+if ! printf 'y\n' | script -qefc \
+	"bash '$ROOT/bin/llm.sh' llama 'Read the notes' --stream false --tools read --schema boolean" /dev/null \
+	>"$TEST_DIRECTORY/output" 2>"$TEST_DIRECTORY/error"; then
+	cat "$TEST_DIRECTORY/output" "$TEST_DIRECTORY/error" >&2
+	exit 1
+fi
+if ! rg -q 'tool_execs/read\.sh' "$TEST_DIRECTORY/output" "$TEST_DIRECTORY/error"; then
+	cat "$TEST_DIRECTORY/output" "$TEST_DIRECTORY/error" >&2
+	exit 1
+fi
+jq -e '
+	.tools == [{type:"function",function:{
+		name:"read",description:"Read local files",
+		parameters:{type:"object",properties:{paths:{type:"array",items:{type:"string"}}},required:["paths"]}
+	}}] and
+	.tool_choice == "auto" and
+	.stream == false and
+	(has("stream_options") | not) and
+	.response_format.json_schema.name == "boolean" and
+	.messages[-1].role == "user"
+' "$TEST_DIRECTORY/llama-tool-request-1.json" >/dev/null
+jq -e '
+	.messages[-2].role == "assistant" and
+	.messages[-2].tool_calls[0].id == "llama-call-1" and
+	.messages[-2].tool_calls[0].function.name == "read" and
+	(.messages[-2].tool_calls[0].function.arguments | fromjson | .paths | length == 1) and
+	.messages[-1].role == "tool" and
+	.messages[-1].tool_call_id == "llama-call-1" and
+	(.messages[-1].content | fromjson) == {content:"file content\nwith \"quotes\"\n"} and
+	.stream == false and
+	(has("stream_options") | not) and
+	.response_format.json_schema.name == "boolean"
+' "$TEST_DIRECTORY/llama-tool-request-2.json" >/dev/null
+ask llama 'Follow up on the notes' </dev/null >"$TEST_DIRECTORY/output"
+assert_request '
+	(has("tools") | not) and
+	.messages[1].content == "Read the notes" and
+	.messages[2].role == "assistant" and
+	.messages[2].tool_calls[0].id == "llama-call-1" and
+	.messages[3].role == "tool" and
+	(.messages[4].content | fromjson) == {result:true} and
+	.messages[-1].content == "Follow up on the notes"
+'
+sqlite3 "$TEST_DB" \
+	"DELETE FROM messages WHERE session_id = 'llama-tool-session'; DELETE FROM sessions WHERE id = 'llama-tool-session';"
+unset LLAMA_TOOL_TEST_MODE AGENT_SESSION_ID
+
+custom_history_db="$HOME/custom-history/history.db"
+LLM_CLIENT_DB_PATH="$custom_history_db" AGENT_SESSION_ID='custom-db-session' \
+	ask llama 'Custom history database' </dev/null >"$TEST_DIRECTORY/output"
+[[ "$(sqlite3 "$custom_history_db" \
+	"SELECT count(*) FROM messages WHERE session_id = 'custom-db-session';")" == 2 ]]
+
+history_limit_session='history-limit-zero-session'
+sqlite3 "$TEST_DB" \
+	"INSERT INTO sessions (id) VALUES ('$history_limit_session');
+	 INSERT INTO messages (session_id, role, content) VALUES
+	 ('$history_limit_session', 'user', 'Old user prompt'),
+	 ('$history_limit_session', 'assistant', 'Old assistant response');"
+LLM_HISTORY_LIMIT=0 AGENT_SESSION_ID="$history_limit_session" \
+	ask llama 'Only the current prompt' </dev/null >"$TEST_DIRECTORY/output"
+assert_request '.messages | length == 2 and .[1].content == "Only the current prompt"'
+sqlite3 "$TEST_DB" \
+	"DELETE FROM messages WHERE session_id = '$history_limit_session';
+	 DELETE FROM sessions WHERE id = '$history_limit_session';"
+
 export AGENT_SESSION_ID='test-session'
 ask 'First question' </dev/null >"$TEST_DIRECTORY/output"
 ask gemini 'Second question' </dev/null >"$TEST_DIRECTORY/output"
 assert_request '[.input[].text] == ["User: First question", "Assistant: **Hello** world", "User: Second question"]'
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" 'SELECT count(*) FROM messages;')" == 4 ]]
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" 'SELECT content FROM messages ORDER BY id DESC LIMIT 1;')" == '**Hello** world' ]]
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(*) FROM messages WHERE json_extract(metadata, '$.model') = 'gemma4-31bunc';")" == 0 ]]
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(*) FROM messages WHERE json_extract(metadata, '$.model') = 'gemini-flash-latest';")" == 2 ]]
+[[ "$(sqlite3 "$TEST_DB" 'SELECT count(*) FROM messages;')" == 4 ]]
+[[ "$(sqlite3 "$TEST_DB" 'SELECT content FROM messages ORDER BY id DESC LIMIT 1;')" == '**Hello** world' ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(*) FROM messages WHERE json_extract(metadata, '$.model') = 'gemma4-31bunc';")" == 0 ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(*) FROM messages WHERE json_extract(metadata, '$.model') = 'gemini-flash-latest';")" == 2 ]]
+bash "$ROOT/bin/llm.sh" print_sessions test-session >"$TEST_DIRECTORY/output"
+rg -q '^===== Session test-session =====$' "$TEST_DIRECTORY/output"
+rg -q 'First question' "$TEST_DIRECTORY/output"
+SESSIONS_TO_PRINT=test-session bash "$ROOT/bin/llm.sh" print_sessions >"$TEST_DIRECTORY/output"
+rg -q '^===== Session test-session =====$' "$TEST_DIRECTORY/output"
+if bash "$ROOT/bin/llm.sh" print_sessions >"$TEST_DIRECTORY/output" 2>"$TEST_DIRECTORY/error"; then
+	echo 'Expected print_sessions without session IDs to fail' >&2
+	exit 1
+fi
+rg -q 'No sessions provided via SESSIONS_TO_PRINT or arguments' "$TEST_DIRECTORY/error"
 
-sqlite3 "$HOME/.local/share/llm-cli/.db" "INSERT INTO sessions (id) VALUES ('large-session'); INSERT INTO messages (session_id, role, content) VALUES ('large-session', 'user', replace(hex(zeroblob(140000)), '00', 'x'));"
+sqlite3 "$TEST_DB" "INSERT INTO sessions (id) VALUES ('large-session'); INSERT INTO messages (session_id, role, content) VALUES ('large-session', 'user', replace(hex(zeroblob(140000)), '00', 'x'));"
 export AGENT_SESSION_ID='large-session'
 ask 'Continue session' </dev/null >"$TEST_DIRECTORY/output"
 assert_request '(.messages[1].content | length) == 140000 and .messages[2].content == "Continue session"'
@@ -652,7 +837,7 @@ legacy_step=$(jq -cn '{
 		{type: "text", text: "", annotations: [{type: "url_citation", url: "https://example.test", title: "Example"}]}
 	]
 }')
-sqlite3 "$HOME/.local/share/llm-cli/.db" "INSERT INTO sessions (id) VALUES ('legacy-history'); INSERT INTO messages (session_id, role, content) VALUES ('legacy-history', 'assistant_step', '$legacy_step');"
+sqlite3 "$TEST_DB" "INSERT INTO sessions (id) VALUES ('legacy-history'); INSERT INTO messages (session_id, role, content) VALUES ('legacy-history', 'assistant_step', '$legacy_step');"
 export AGENT_SESSION_ID='legacy-history'
 ask gemini 'Question after prior search' </dev/null >"$TEST_DIRECTORY/output"
 assert_request '.input[0].type == "model_output" and [.input[0].content[] | select(.type == "text") | .text] == ["Prior search answer"]'
@@ -665,7 +850,7 @@ export BLOCKED=true
 expect_failure gemini 'Blocked prompt'
 rg -q 'Gemini API error: Prompt blocked' "$TEST_DIRECTORY/error"
 unset BLOCKED
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(*) FROM messages WHERE session_id = 'test-session' AND role = 'assistant';")" == 2 ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(*) FROM messages WHERE session_id = 'test-session' AND role = 'assistant';")" == 2 ]]
 unset AGENT_SESSION_ID
 
 export MISSING_KEY=true
@@ -684,7 +869,6 @@ expect_failure 'Hello' --files
 expect_failure gemini 'Hello' --location local
 expect_failure --search 'Hello'
 expect_failure --schema missing 'Hello'
-expect_failure llama --stream false 'Unsupported'
 expect_failure grok --stream=invalid 'Invalid stream option'
 expect_failure gemini 'Hello' --model 'bad/model'
 expect_failure gemini 'Hello' --images "$TEST_DIRECTORY/missing.png"
@@ -728,11 +912,11 @@ for prompt in 'Read the notes' 'Read the notes again'; do
 done
 unset TOOL_TEST_MODE
 assert_request '.stream == true'
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(*) FROM messages WHERE session_id = 'tool-session' AND role = 'user';")" == 2 ]]
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(*) FROM messages WHERE session_id = 'tool-session' AND role = 'assistant_step';")" == 6 ]]
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(*) FROM messages WHERE session_id = 'tool-session' AND role = 'tool_result';")" == 2 ]]
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(*) FROM messages WHERE session_id = 'tool-session' AND role = 'human_gate';")" == 2 ]]
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(DISTINCT json_extract(metadata, '$.event_key')) FROM messages WHERE session_id = 'tool-session';")" == 12 ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(*) FROM messages WHERE session_id = 'tool-session' AND role = 'user';")" == 2 ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(*) FROM messages WHERE session_id = 'tool-session' AND role = 'assistant_step';")" == 6 ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(*) FROM messages WHERE session_id = 'tool-session' AND role = 'tool_result';")" == 2 ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(*) FROM messages WHERE session_id = 'tool-session' AND role = 'human_gate';")" == 2 ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(DISTINCT json_extract(metadata, '$.event_key')) FROM messages WHERE session_id = 'tool-session';")" == 12 ]]
 assert_request '
 	([.input[] | select(.type == "function_call")] | length == 2) and
 	([.input[] | select(.type == "function_result")] | length == 2) and
@@ -746,10 +930,10 @@ assert_request '
 		["file content\nwith \"quotes\"\n", "file content\nwith \"quotes\"\n"])
 '
 source "$ROOT/lib/db.sh"
-duplicate_key=$(sqlite3 "$HOME/.local/share/llm-cli/.db" \
+duplicate_key=$(sqlite3 "$TEST_DB" \
 	"SELECT json_extract(metadata, '$.event_key') FROM messages WHERE session_id = 'tool-session' AND role = 'tool_result' ORDER BY id LIMIT 1;")
 db:insert_message tool_result duplicate null "$duplicate_key" duplicate
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(*) FROM messages WHERE session_id = 'tool-session' AND role = 'tool_result';")" == 2 ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(*) FROM messages WHERE session_id = 'tool-session' AND role = 'tool_result';")" == 2 ]]
 export TOOL_TEST_MODE=true
 if printf 'n\n' | script -qefc "bash '$ROOT/bin/llm.sh' gemini 'Decline reading the notes' --tools read" /dev/null \
 	>"$TEST_DIRECTORY/output" 2>"$TEST_DIRECTORY/error"; then
@@ -758,10 +942,10 @@ if printf 'n\n' | script -qefc "bash '$ROOT/bin/llm.sh' gemini 'Decline reading 
 fi
 unset TOOL_TEST_MODE
 rg -q 'Execution cancelled' "$TEST_DIRECTORY/output"
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(*) FROM messages WHERE session_id = 'tool-session' AND role = 'human_gate' AND json_extract(content, '$.status') = 'declined';")" == 1 ]]
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(*) FROM messages WHERE session_id = 'tool-session' AND role = 'tool_result';")" == 3 ]]
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(DISTINCT json_extract(metadata, '$.event_key')) FROM messages WHERE session_id = 'tool-session';")" == 17 ]]
-sqlite3 "$HOME/.local/share/llm-cli/.db" \
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(*) FROM messages WHERE session_id = 'tool-session' AND role = 'human_gate' AND json_extract(content, '$.status') = 'declined';")" == 1 ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(*) FROM messages WHERE session_id = 'tool-session' AND role = 'tool_result';")" == 3 ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(DISTINCT json_extract(metadata, '$.event_key')) FROM messages WHERE session_id = 'tool-session';")" == 17 ]]
+sqlite3 "$TEST_DB" \
 	"UPDATE messages SET content = json_set(content, '$.signature', 'gemini-only-test-signature')
 	 WHERE session_id = 'tool-session' AND role = 'assistant_step'
 	 AND json_extract(content, '$.type') = 'thought';"
@@ -791,7 +975,7 @@ assert_request '
 	(tostring | contains("human_gate") | not) and
 	(has("tools") | not)
 '
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(*) FROM messages WHERE session_id = 'tool-session';")" == 19 ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(*) FROM messages WHERE session_id = 'tool-session';")" == 19 ]]
 ask grok 'Continue the critique' </dev/null >"$TEST_DIRECTORY/output"
 assert_request '
 	(.input | length == 18) and
@@ -801,7 +985,7 @@ assert_request '
 	([.input[] | select(.type == "function_call")] | length == 3) and
 	([.input[] | select(.type == "function_call_output")] | length == 3)
 '
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(*) FROM messages WHERE session_id = 'tool-session';")" == 21 ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(*) FROM messages WHERE session_id = 'tool-session';")" == 21 ]]
 unset AGENT_SESSION_ID
 
 export INPUT_TEST_MODE=true
@@ -823,8 +1007,8 @@ assert_request '
 	.input[-1].type == "function_result" and .input[-1].name == "input" and
 	(.input[-1].result[0].text | fromjson) == {content:"  notes\\with \"quotes\".txt  \n"}
 '
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT count(*) FROM messages WHERE session_id = 'input-session';")" == 5 ]]
-[[ "$(sqlite3 "$HOME/.local/share/llm-cli/.db" "SELECT json_extract(content, '$.status') FROM messages WHERE session_id = 'input-session' AND role = 'human_gate';")" == approved ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT count(*) FROM messages WHERE session_id = 'input-session';")" == 5 ]]
+[[ "$(sqlite3 "$TEST_DB" "SELECT json_extract(content, '$.status') FROM messages WHERE session_id = 'input-session' AND role = 'human_gate';")" == approved ]]
 if printf 'n\n' | script -qefc "bash '$ROOT/bin/llm.sh' gemini 'Ask again' --tools input" /dev/null \
 	>"$TEST_DIRECTORY/output" 2>"$TEST_DIRECTORY/error"; then
 	echo 'Expected declined input tool to fail' >&2
@@ -861,6 +1045,7 @@ PYTHON
 PYTHONPATH="$ROOT/libexec${PYTHONPATH:+:$PYTHONPATH}" python3 - <<'PYTHON'
 import io
 import json
+import re
 from unittest.mock import patch
 
 from rich.console import Console
@@ -1117,6 +1302,28 @@ assert '  \x1b[38;2;0;135;255m"key"\x1b[0m:' in rendered
 assert '\x1b[38;2;0;175;95m"text"\x1b[0m' in rendered
 assert '\x1b[38;2;175;95;255mtrue\x1b[0m' in rendered
 assert '\x1b[38;2;255;135;0m42\x1b[0m' in rendered
+
+linebreak_output = io.StringIO()
+linebreak_terminal = TerminalWriter()
+assert linebreak_terminal.console.soft_wrap
+linebreak_terminal.console = Console(
+	file=linebreak_output, width=120, color_system=None, soft_wrap=True
+)
+linebreak_terminal.write_token("First copied line\nSecond copied line")
+assert linebreak_terminal.finish()
+assert "First copied line\nSecond copied line" in linebreak_output.getvalue()
+
+long_value = "x" * 512
+long_output = io.StringIO()
+long_terminal = TerminalWriter(structured_output=True)
+long_terminal.console = Console(
+	file=long_output, force_terminal=True, color_system="truecolor", width=40,
+	soft_wrap=True,
+)
+render_event(json.dumps({"token": json.dumps({"long": long_value})}), long_terminal)
+assert long_terminal.finish()
+rendered_long_output = re.sub(r"\x1b\[[0-9;]*m", "", long_output.getvalue())
+assert long_value in rendered_long_output.replace("\n", "")
 PYTHON
 
 printf 'All CLI backend tests passed.\n'

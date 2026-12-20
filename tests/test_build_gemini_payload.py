@@ -93,6 +93,31 @@ class GeminiPayloadTests(unittest.TestCase):
             f"System instructions\n\nMore instructions\n\n{INSTRUCTIONS}",
         )
 
+    def test_pdf_uses_interactions_document_content(self) -> None:
+        pdf_data = "JVBERi0xLjQ="
+        self.request["pdfs"] = [
+            {"path": "report.pdf", "mime_type": "application/pdf", "data": pdf_data}
+        ]
+        payload = self.payload()
+        self.assertEqual(payload["input"], [
+            {
+                "type": "text",
+                "text": 'Hello\n"world"',
+            },
+            {
+                "type": "document",
+                "data": pdf_data,
+                "mime_type": "application/pdf",
+            },
+        ])
+
+    def test_pdf_requires_pdf_mime_type(self) -> None:
+        self.request["pdfs"] = [
+            {"path": "report.pdf", "mime_type": "text/plain", "data": "content"}
+        ]
+        with self.assertRaisesRegex(ValueError, "mime_type application/pdf"):
+            self.payload()
+
     def test_schema_aliases_and_tools(self) -> None:
         schema = {"type": "object", "properties": {"x": {"type": "null", "default": None}}}
         tools = [
@@ -108,7 +133,10 @@ class GeminiPayloadTests(unittest.TestCase):
 
     def test_tool_replay_is_lossless_and_does_not_duplicate_attachments(self) -> None:
         history = [
-            {"type": "user_input", "content": [{"type": "text", "text": "Read"}]},
+            {"type": "user_input", "content": [
+                {"type": "text", "text": "Read"},
+                {"type": "document", "data": "JVBERi0xLjQ=", "mime_type": "application/pdf"},
+            ]},
             {"type": "thought", "signature": "opaque-signature", "summary": []},
             {"type": "function_call", "name": "read", "id": "call1", "arguments": {"x": None}},
             {"type": "function_result", "name": "read", "call_id": "call1",
@@ -147,6 +175,7 @@ class GeminiPayloadTests(unittest.TestCase):
             {}, {"messages": []}, {"messages": [None]},
             {"messages": [{"role": "user", "content": None}]},
             {**self.request, "images": {}}, {**self.request, "files": ""},
+            {**self.request, "pdfs": {}},
             {**self.request, "tool_history": {}},
         ):
             with self.subTest(request=request), self.assertRaises(ValueError):
