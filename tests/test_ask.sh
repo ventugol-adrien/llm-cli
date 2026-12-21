@@ -1313,6 +1313,17 @@ linebreak_terminal.write_token("First copied line\nSecond copied line")
 assert linebreak_terminal.finish()
 assert "First copied line\nSecond copied line" in linebreak_output.getvalue()
 
+quote_output = io.StringIO()
+quote_terminal = TerminalWriter()
+quote_terminal.console = Console(file=quote_output, width=18, soft_wrap=True, color_system=None)
+quote = "one two three four five six seven eight nine ten"
+quote_terminal.write_token("> " + quote)
+assert quote_terminal.finish()
+quote_lines = quote_output.getvalue().strip().splitlines()
+assert len(quote_lines) > 1
+assert all(line.startswith("▌ ") and len(line) <= 18 for line in quote_lines)
+assert " ".join(line[2:].strip() for line in quote_lines) == quote
+
 long_value = "x" * 512
 long_output = io.StringIO()
 long_terminal = TerminalWriter(structured_output=True)

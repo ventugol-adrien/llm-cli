@@ -9,9 +9,9 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from rich.console import Console
+from rich.console import Console, ConsoleOptions, RenderResult
 from rich.live import Live
-from rich.markdown import Markdown
+from rich.markdown import BlockQuote, Markdown
 from rich.status import Status
 from rich.style import Style
 from rich.syntax import Syntax, SyntaxTheme
@@ -86,6 +86,18 @@ def preserve_markdown_line_breaks(markdown: str) -> str:
             content += "  "
         lines.append(content + ending)
     return "".join(lines)
+
+
+class WrappingBlockQuote(BlockQuote):
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        # Rich crops quote lines to the inset width before the terminal can wrap them.
+        return super().__rich_console__(
+            console, options.update(no_wrap=False, overflow="fold")
+        )
+
+
+class ResponseMarkdown(Markdown):
+    elements = {**Markdown.elements, "blockquote_open": WrappingBlockQuote}
 
 
 class TerminalWriter:
@@ -188,7 +200,7 @@ class TerminalWriter:
         if self.structured_output or self.buffered:
             return
 
-        markdown = Markdown(preserve_markdown_line_breaks(self.response))
+        markdown = ResponseMarkdown(preserve_markdown_line_breaks(self.response))
         if not self.console.is_terminal:
             return
 
@@ -307,7 +319,7 @@ class TerminalWriter:
         elif self.live is not None:
             self.live.stop()
         elif self.response:
-            self.console.print(Markdown(preserve_markdown_line_breaks(self.response)))
+            self.console.print(ResponseMarkdown(preserve_markdown_line_breaks(self.response)))
         elif self.thinking:
             self.console.print()
 
