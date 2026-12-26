@@ -47,8 +47,8 @@ def _validated_model(model: str) -> str:
 def _build_configs(model_name: str) -> interactions.GenerationConfig:
     """Determine thinking and generation configurations based on model name."""
     model_name = _validated_model(model_name)
-    if model_name == "gemini-flash-latest" or model_name.startswith(
-        ("gemini-3.6", "gemini-3.7", "gemini-3.8", "gemini-4")
+    if model_name.startswith(
+        ("gemini-helium", "gemini-3.6", "gemini-3.7", "gemini-3.8", "gemini-4")
     ):
         return interactions.GenerationConfig(
             thinking_level="high", thinking_summaries="auto"
@@ -112,7 +112,9 @@ def _build_input(
         if not isinstance(image.get("data"), str) or not isinstance(
             image.get("mime_type"), str
         ):
-            raise ValueError("Gemini image attachment requires string data and mime_type")
+            raise ValueError(
+                "Gemini image attachment requires string data and mime_type"
+            )
         parts.append(interactions.ImageContent.model_validate(image))
 
     pdfs = request.get("pdfs", [])
@@ -183,8 +185,13 @@ def build_payload(
     result = payload.model_dump(mode="json", by_alias=True)
     # SDK open unions can accept malformed data as UNKNOWN or omit extra fields.
     # Never silently rewrite replayed steps (especially thought signatures).
-    if request.get("tool_history") is not None and result["input"] != request["tool_history"]:
-        raise ValueError("Gemini tool history cannot be serialized losslessly by the SDK")
+    if (
+        request.get("tool_history") is not None
+        and result["input"] != request["tool_history"]
+    ):
+        raise ValueError(
+            "Gemini tool history cannot be serialized losslessly by the SDK"
+        )
     if result["tools"] != tools:
         raise ValueError("Gemini tools cannot be serialized losslessly by the SDK")
     return result
@@ -204,7 +211,9 @@ def _load_json(value: str, label: str) -> Any:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build a Gemini Interactions API payload.")
+    parser = argparse.ArgumentParser(
+        description="Build a Gemini Interactions API payload."
+    )
     parser.add_argument("request", type=Path, help="Request JSON written by ask.sh")
     parser.add_argument("--model", required=True)
     parser.add_argument("--stream", required=True)
@@ -221,7 +230,9 @@ def main() -> None:
     if not isinstance(request, dict):
         _fail(f"Gemini request must be a JSON object: {args.request}")
 
-    tools = [interactions.GoogleSearch().model_dump(by_alias=True)] if args.search else []
+    tools = (
+        [interactions.GoogleSearch().model_dump(by_alias=True)] if args.search else []
+    )
     tools.extend(_load_json(raw_tool, "tool definition") for raw_tool in args.tool)
     try:
         payload = build_payload(
