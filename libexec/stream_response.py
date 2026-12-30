@@ -108,7 +108,11 @@ class TerminalWriter:
         provider: str = "llama",
         status_label: str | None = None,
     ) -> None:
-        self.console = Console(highlight=False, soft_wrap=True)
+        self.console = Console(highlight=False)
+        # Console-level soft_wrap disables word wrapping for every renderable,
+        # including streamed markdown, which crops long lines instead of wrapping
+        # them. Keep it only for piped output; terminals need real wrapping.
+        self.console.soft_wrap = not self.console.is_terminal
         self.structured_output = structured_output
         self.buffered = buffered
         self.status: Status | None = None
