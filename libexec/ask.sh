@@ -78,7 +78,7 @@ while [[ $# -gt 0 ]]; do
 			shift
 		else
 			shift
-			if [[ $# -gt 0 && ( "$1" == true || "$1" == false || -z "$1" ) ]]; then
+			if [[ $# -gt 0 && ("$1" == true || "$1" == false || -z "$1") ]]; then
 				stream_value="$1"
 				shift
 			fi
@@ -195,10 +195,10 @@ load_tool() {
 		echo "Tool not found: $tool_name" >&2
 		return 1
 	fi
-	if ! tool_definition=$(python3 - "$tool_file" "$tool_name" <<'PYTHON'
+	if ! tool_definition=$(
+		python3 - "$tool_file" "$tool_name" <<'PYTHON'
 import json
 import sys
-
 import yaml
 
 path, requested_name = sys.argv[1:]
@@ -213,43 +213,59 @@ if not isinstance(definition, dict):
     print(f"Tool configuration must contain a mapping: {path}", file=sys.stderr)
     raise SystemExit(1)
 tool_type = definition.get("type")
-if tool_type not in ("google_search", "function"):
-    print(f"Unsupported tool type {tool_type!r} in {path}; expected 'google_search' or 'function'", file=sys.stderr)
-    raise SystemExit(1)
-if tool_type != "function":
-    print(json.dumps(definition, separators=(",", ":")))
-    raise SystemExit(0)
-if definition.get("name") != requested_name:
+if tool_type not in ("google_search", "function", "mcp_server"):
     print(
-        f"Tool name in {path} must match requested name {requested_name!r}",
+        f"Unsupported tool type {tool_type!r} in {path}; expected 'google_search', 'function', or 'mcp_server'",
         file=sys.stderr,
     )
     raise SystemExit(1)
-if not isinstance(definition.get("description"), str) or not definition["description"].strip():
-    print(f"Tool configuration requires a non-empty description: {path}", file=sys.stderr)
-    raise SystemExit(1)
-parameters = definition.get("parameters")
-if not isinstance(parameters, dict) or parameters.get("type") != "object":
-    print(f"Tool configuration requires object parameters: {path}", file=sys.stderr)
-    raise SystemExit(1)
 
-print(json.dumps({
-    "type": "function",
-    "name": requested_name,
-    "description": definition["description"],
-    "parameters": parameters,
-}, separators=(",", ":")))
+if tool_type == "mcp_server":
+    if definition.get("name") != requested_name:
+        print(
+            f"Tool name in {path} must match requested name {requested_name!r}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    url = definition.get("url")
+    if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+        print(f"MCP tool configuration requires a valid url: {path}", file=sys.stderr)
+        raise SystemExit(1)
+    headers = definition.get("headers")
+    if headers is not None and (
+        not isinstance(headers, dict)
+        or not all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items())
+    ):
+        print(f"MCP tool headers must be a string-to-string mapping: {path}", file=sys.stderr)
+        raise SystemExit(1)
+    payload = {
+        "type": "mcp_server",
+        "name": requested_name,
+        "url": url,
+    }
+    if headers:
+        payload["headers"] = headers
+    print(json.dumps(payload, separators=(",", ":")))
+    raise SystemExit(0)
+
+if tool_type != "function":
+    print(json.dumps(definition, separators=(",", ":")))
+    raise SystemExit(0)
 PYTHON
 	); then
 		return 1
 	fi
-	if [[ "$(jq -r '.type' <<<"$tool_definition")" == function ]]; then
-		tool_executable="$SCRIPT_DIRECTORY/tool_execs/$tool_name.sh"
-		if [[ ! -x "$tool_executable" || -d "$tool_executable" ]]; then
-			echo "Tool executable not found: $tool_executable" >&2
-			return 1
-		fi
-		FUNCTION_TOOL_NAMES+=("$tool_name")
+	if [[ "$(jq -r '.type' <<<"$tool_definition")" == mcp_server ]]; then
+		local mcp_fn mcp_fn_name
+		while IFS= read -r mcp_fn; do
+			[[ -z "$mcp_fn" ]] && continue
+			mcp_fn_name=$(jq -r '.name' <<<"$mcp_fn")
+			TOOL_DEFINITIONS+=("$mcp_fn")
+			FUNCTION_TOOL_NAMES+=("$mcp_fn_name")
+			MCP_TOOL_CONFIG["$mcp_fn_name"]="$tool_file"
+		done < <(python3 "$SCRIPT_DIRECTORY/mcp_client.py" list "$tool_file")
+		LOADED_TOOL_NAMES+=("$tool_name")
+		return 0
 	fi
 	TOOL_DEFINITIONS+=("$tool_definition")
 	LOADED_TOOL_NAMES+=("$tool_name")
@@ -257,6 +273,7 @@ PYTHON
 
 LOADED_TOOL_NAMES=()
 FUNCTION_TOOL_NAMES=()
+declare -A MCP_TOOL_CONFIG=()
 for tool_name in "${TOOL_NAMES[@]}"; do
 	load_tool "$tool_name"
 done
@@ -680,7 +697,11 @@ if [[ ${#TOOL_NAMES[@]} -gt 0 ]]; then
 				echo "$PROVIDER requested an unregistered tool: $call_name" >&2
 				exit 1
 			fi
-			tool_executable="$SCRIPT_DIRECTORY/tool_execs/$call_name.sh"
+			if [[ -n "${MCP_TOOL_CONFIG[$call_name]:-}" ]]; then
+				tool_executable="$SCRIPT_DIRECTORY/mcp_client.py"
+			else
+				tool_executable="$SCRIPT_DIRECTORY/tool_execs/$call_name.sh"
+			fi
 			tool_output_file="$ASSET_TEMP_DIR/tool-output"
 			tool_result_file="$ASSET_TEMP_DIR/tool-result.json"
 			function_result_file="$ASSET_TEMP_DIR/function-result.json"
@@ -690,7 +711,9 @@ if [[ ${#TOOL_NAMES[@]} -gt 0 ]]; then
 				jq -cn '{error: "Not executed because an earlier function call was not approved"}' \
 					>"$tool_result_file"
 			else
-				if "$SCRIPT_DIRECTORY/confirm_exec.sh" --tool-call "$PROVIDER" "$call_name" \
+				if MCP_TOOL_FILE="${MCP_TOOL_CONFIG[$call_name]:-}" \
+					MCP_REMOTE_TOOL="${call_name#*__}" \
+					"$SCRIPT_DIRECTORY/confirm_exec.sh" --tool-call "$PROVIDER" "$call_name" \
 					"$tool_executable" "$call_arguments" "$call_arguments" >"$tool_output_file"; then
 					gate_status=approved
 					jq -cn --rawfile content "$tool_output_file" '{content: $content}' \

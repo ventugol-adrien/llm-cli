@@ -10,6 +10,8 @@ from typing import Any, NoReturn
 from google.genai import interactions
 from pydantic import SerializeAsAny, TypeAdapter, ValidationError
 
+from pass_secrets import resolve_pass_env
+
 INSTRUCTIONS = (
     "Prefer Bash for scripts and command-line solutions. When Bash is not appropriate, "
     "suggest Python and briefly explain why. In Gemini API examples, use "
@@ -178,7 +180,7 @@ def build_payload(
         system_instruction=_system_instruction(request),
         generation_config=_build_configs(model),
         stream=stream,
-        store=False,
+        store=True,
         tools=TOOL_ADAPTER.validate_python(tools),
         response_format=response_format,
     )
@@ -241,7 +243,7 @@ def main() -> None:
             stream=_parse_bool(args.stream),
             schema_name=args.schema_name,
             schema=_load_json(args.schema_json, "schema"),
-            tools=tools,
+            tools=resolve_pass_env(tools),
         )
     except ValidationError as error:
         details = "; ".join(
